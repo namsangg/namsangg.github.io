@@ -5,9 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src 'self'; connect-src https://firestore.googleapis.com; base-uri 'none'; form-action 'none'">
 <title>Coverday plan</title>
 <!--
-  Coverday 공유 페이지(읽기 전용). 데이터는 주소의 # 뒤(브라우저가 서버로 보내지 않음).
+  Coverday 공유 페이지(읽기 전용). 두 가지 링크:
+  #1.<데이터>  예전 방식 — 데이터가 주소의 # 뒤(브라우저가 서버로 보내지 않음).
+  #s.<22자 ID> 계속 맞는 링크(S3b) — Firestore REST 로 shares/<ID> 문서 하나만 읽는다(로그인·SDK 없음, 목록 조회 불가).
   형식은 앱 lib/model/share.dart 주석과 같다. 받은 글자는 textContent 로만 넣는다(HTML 로 해석하지 않음).
 -->
 <style>
@@ -107,7 +110,18 @@
     return b;
   }
 
-  function renderPlan(d) {
+  function todayUtc() { var n = new Date(); return Date.UTC(n.getFullYear(), n.getMonth(), n.getDate()); }
+  function clock(t) {
+    var h = t.getHours(), m = t.getMinutes();
+    return (h % 12 === 0 ? 12 : h % 12) + ":" + (m < 10 ? "0" : "") + m + " " + (h < 12 ? "AM" : "PM");
+  }
+  function when(t) {
+    var day = Date.UTC(t.getFullYear(), t.getMonth(), t.getDate()), diff = Math.round((todayUtc() - day) / 86400000);
+    var d = diff === 0 ? "today" : diff === 1 ? "yesterday" : MON[t.getMonth()] + " " + t.getDate();
+    return d + ", " + clock(t);
+  }
+
+  function renderPlan(d, live) {
     var S = Array.isArray(d.s) ? d.s : [];
     function s(i) { return typeof i === "number" && i >= 0 && i < S.length ? str(S[i]) : ""; }
     app.textContent = "";
@@ -116,12 +130,24 @@
     app.appendChild(el("h1", "", title));
     var made = parseIso(d.a);
     var asof = el("p", "asof");
-    asof.appendChild(document.createTextNode("Plan as of "));
-    asof.appendChild(el("b", "", made ? md(made) : "?"));
-    asof.appendChild(document.createTextNode(". Ask for a new link if it changes."));
+    if (live) {
+      asof.appendChild(document.createTextNode("Updated "));
+      asof.appendChild(el("b", "", when(live.at)));
+      asof.appendChild(document.createTextNode(". This page changes when their plan does."));
+    } else {
+      asof.appendChild(document.createTextNode("Plan as of "));
+      asof.appendChild(el("b", "", made ? md(made) : "?"));
+      asof.appendChild(document.createTextNode(". Ask for a new link if it changes."));
+    }
     app.appendChild(asof);
     var days = Array.isArray(d.d) ? d.d : [];
-    if (!days.length) app.appendChild(el("p", "", "Nothing planned for these days."));
+    // 계속 맞는 링크: 지난 날은 숨기고(f), Coming up 은 오늘부터 w 일만 — 앱이 며칠 안 열려도 날이 밀린다.
+    var from = todayUtc(), upto = typeof d.w === "number" ? from + d.w * 86400000 : Infinity;
+    if (d.f === 1) days = days.filter(function (day) {
+      var t = Array.isArray(day) ? parseIso(day[0]) : null;
+      return t && t.getTime() >= from && t.getTime() < upto;
+    });
+    if (!days.length) app.appendChild(el("p", "", d.w ? "Nothing planned in the next " + (d.w % 7 === 0 ? d.w / 7 + " weeks" : d.w + " days") + "." : "Nothing planned for these days."));
     days.forEach(function (day) {
       if (!Array.isArray(day)) return;
       var date = parseIso(day[0]);
@@ -155,6 +181,50 @@
     app.appendChild(printButton("Print this plan"));
     app.appendChild(el("p", "note", "Read-only. Made with Coverday."));
   }
+
+  // ── 계속 맞는 링크 ──
+  var SHARES = "https://firestore.googleapis.com/v1/projects/prand-admin/databases/(default)/documents/shares/";
+  var liveId = null, loading = false;
+  function retryBox(title, body) {
+    show(title, body);
+    var b = el("button", "", "Try again");
+    b.type = "button";
+    b.addEventListener("click", function () { loadLive(liveId); });
+    app.appendChild(b);
+  }
+  function loadLive(id) {
+    if (loading) return;
+    loading = true;
+    fetch(SHARES + id, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" })
+      .then(function (r) {
+        if (r.status === 404) return { gone: true };
+        if (!r.ok) throw new Error("status " + r.status);
+        return r.json();
+      })
+      .then(function (doc) {
+        loading = false;
+        if (id !== liveId) return;
+        // 404 = 꺼졌거나, 보낸 폰이 아직 서버에 올리지 못함(오프라인에서 보냄). 둘 다 사실대로.
+        if (doc.gone) return retryBox("This plan isn't here", "The link was turned off, or the sender's phone hasn't sent the plan yet. Try again in a minute, or ask the person who sent it.");
+        var f = doc.fields || {};
+        var exp = f.exp && f.exp.timestampValue ? new Date(f.exp.timestampValue) : null;
+        if (!exp || exp.getTime() <= Date.now()) return show("This link has expired", "It hasn't been updated in a long time. Ask the person who sent it for a new one.");
+        var d;
+        try { d = JSON.parse(str(f.p && f.p.stringValue)); } catch (e) { d = null; }
+        if (!d || typeof d !== "object") return show("This link is incomplete", "Ask the person who sent it to share it again.");
+        if (d.v !== 1) return show("Update needed", "This link was made by a newer Coverday. Reload the page, or ask for a new link.");
+        var at = f.at && f.at.timestampValue ? new Date(f.at.timestampValue) : new Date();
+        renderPlan(d, { at: at });
+      })
+      .catch(function () {
+        loading = false;
+        if (id === liveId) retryBox("Couldn't load the plan", "Check your internet connection, then try again.");
+      });
+  }
+  // 열어 둔 탭으로 돌아오면 다시 읽는다(문서 하나 = 읽기 1번).
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible" && liveId) loadLive(liveId);
+  });
 
   function renderCard(d) {
     app.textContent = "";
@@ -202,6 +272,14 @@
   }
 
   function run() {
+    var h = location.hash.slice(1);
+    if (h.slice(0, 2) === "s.") {
+      var id = h.slice(2);
+      if (!/^[A-Za-z0-9_-]{22}$/.test(id)) return show("This link is incomplete", "Part of the link may be missing. Ask the sender to share it again.");
+      liveId = id;
+      return loadLive(id);
+    }
+    liveId = null;
     var d;
     try { d = decode(); } catch (e) { d = null; }
     if (d && d.future) return show("Update needed", "This link was made by a newer Coverday. Reload the page, or ask for a new link.");
